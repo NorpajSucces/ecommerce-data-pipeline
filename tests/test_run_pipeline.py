@@ -180,6 +180,29 @@ class PipelineRunnerTests(unittest.TestCase):
         )
         self.assertNotIn("--input", customers_command)
 
+    def test_forwards_upsert_mode_and_run_id_to_loaders(self):
+        exit_code, stdout, _, mocked_run, _ = run_runner(
+            argv=["--mode", "upsert"],
+            subprocess_side_effect=[None] * len(ALL_STEPS),
+        )
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("Pipeline mode: upsert", stdout)
+
+        check_cmd = mocked_run.call_args_list[0].args[0]
+        verify_cmd = mocked_run.call_args_list[4].args[0]
+        self.assertNotIn("--mode", check_cmd)
+        self.assertNotIn("--run-id", check_cmd)
+        self.assertNotIn("--mode", verify_cmd)
+        self.assertNotIn("--run-id", verify_cmd)
+
+        for idx in (1, 2, 3):
+            loader_cmd = mocked_run.call_args_list[idx].args[0]
+            self.assertEqual(
+                loader_cmd[-4:],
+                ["--mode", "upsert", "--run-id", "test-run-id"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

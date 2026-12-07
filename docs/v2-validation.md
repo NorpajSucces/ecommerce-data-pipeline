@@ -1,23 +1,38 @@
-# V2 Validation — Snapshot Loaders
+# V2 Validation — Snapshot & Incremental Loaders
 
 ## Scope
-Safe reruns for `staging.customers`, `staging.orders`, and `staging.order_items`.
-All three loaders now use the shared `scripts/snapshot_loader.py`
-implementation. Customer checks cover both the previous standalone implementation
-and the shared implementation after migration.
+Safe snapshot reruns and controlled incremental upserts for `staging.customers`,
+`staging.orders`, and `staging.order_items`.
+All three loaders share `scripts/loader_cli.py`, delegating to
+`scripts/snapshot_loader.py` (default `--mode snapshot`) or
+`scripts/incremental_loader.py` (`--mode upsert`). Customer checks cover both
+the previous standalone implementation and the shared implementation after
+migration.
 Matching-input reruns and changed-input rejection have been checked for all three
 datasets, including original-input reruns after rejection.
 The sequential runner is implemented in `scripts/run_pipeline.py` for an
 existing setup with staging tables and the monthly summary view.
-The audited runner additionally requires `audit.pipeline_runs`, created by
-`sql/003_create_pipeline_audit.sql`.
+The audited runner requires `audit.pipeline_runs` (`sql/003_create_pipeline_audit.sql`)
+and `audit.pipeline_step_metrics` (`sql/004_create_step_metrics.sql`).
 
 ## Implemented Policy
+### Snapshot Mode (`--mode snapshot`, default)
 - Empty target: load incoming data.
 - Populated target with matching data: skip.
 - Populated target with different data: reject the input.
 - Compare complete rows in both directions using EXCEPT ALL.
 - Preserve existing target rows when differing input is rejected.
+
+### Incremental Upsert Mode (`--mode upsert`)
+- Stage incoming CSV rows into a temporary table (`LIKE target INCLUDING ALL`)
+  via `COPY`, enforcing header alignment, non-empty keys, and primary-key
+  uniqueness inside the batch.
+- Synchronize into the target table using PostgreSQL 17
+  `MERGE ... RETURNING merge_action()`, updating matched rows only when at
+  least one non-key column `IS DISTINCT FROM` the incoming value (NULL-safe).
+- Track exact per-table `source_rows`, `inserted_rows`, `updated_rows`, and
+  `unchanged_rows` in `audit.pipeline_step_metrics`, backed by a database
+  `CHECK` constraint enforcing `inserted_rows + updated_rows + unchanged_rows = source_rows`.
 
 ## Executed Checks
 
@@ -176,12 +191,57 @@ The audited runner additionally requires `audit.pipeline_runs`, created by
     `failed_step = NULL`, `exit_code = 0`, duration ~26.79 seconds.
 
 ### Pipeline Audit and Runner Unit Tests (Offline)
-- Expanded tests in `tests/test_run_pipeline.py` and added `tests/test_pipeline_audit.py`.
+- Expanded tests in `tests/test_run_pipeline.py` and `tests/test_pipeline_audit.py`.
 - Executed `uv run python -m unittest discover -s tests -v`.
-- Result: 12 tests passed (`OK`), covering happy path, orders failure, audit start failure,
-  audit finish failure, keyboard interrupt (`exit_code = 130`), CLI input overrides,
-  and audit helper input/rowcount validation.
+- Result: 17 tests passed (`OK` in 0.054s), reviewed from a terminal screenshot
+  supplied by the learner.
+- Coverage includes happy path, orders failure, audit start failure, audit
+  finish failure, keyboard interrupt (`exit_code = 130`), CLI input overrides,
+  `--mode upsert` and `--run-id` forwarding to loader steps only, audit run
+  state validation, and `record_step_metrics` validation (table name, load
+  mode, non-negative non-boolean counts, and row accounting).
 - No PostgreSQL connection was made by these tests.
+
+### Simulated Incremental Batches (Cutoff `2018-07-01 00:00:00`)
+- Executed `uv run python scripts/create_simulated_batches.py` (reviewed from
+  terminal screenshot supplied by the learner).
+- Deterministic lossless split from the raw Olist CSVs without modifying the
+  original files:
+  - **Batch 1 (initial cut):** 86,617 customers, 86,617 orders (with 1,705
+    orders delivered on/after `2018-07-01` rolled back to pre-delivery state),
+    and 98,309 order items.
+  - **Batch 2 (incremental):** 13,324 customers (12,824 new + 500 unchanged),
+    15,029 orders (12,824 new + 1,705 updated + 500 unchanged), and 14,918
+    order items (14,341 new + 577 unchanged).
+
+### Incremental Loading (`MERGE`), Parity Check, and Step Metrics (PostgreSQL 17)
+- Created `audit.pipeline_step_metrics` via `sql/004_create_step_metrics.sql`
+  (reviewed from terminal screenshot: `BEGIN / CREATE TABLE / COMMIT` and 8
+  empty columns).
+- Executed `uv run --env-file .env python scripts/verify_incremental_load.py`
+  against three isolated FK-linked staging test tables (reviewed from terminal
+  screenshot):
+
+| Pass | Dataset | Source | Inserted | Updated | Unchanged | DB Total |
+|---|---|---:|---:|---:|---:|---:|
+| Batch 1 | customers | 86,617 | 86,617 | 0 | 0 | 86,617 |
+| Batch 1 | orders | 86,617 | 86,617 | 0 | 0 | 86,617 |
+| Batch 1 | order_items | 98,309 | 98,309 | 0 | 0 | 98,309 |
+| Batch 2 | customers | 13,324 | 12,824 | 0 | 500 | 99,441 |
+| Batch 2 | orders | 15,029 | 12,824 | 1,705 | 500 | 99,441 |
+| Batch 2 | order_items | 14,918 | 14,341 | 0 | 577 | 112,650 |
+| Rerun Batch 2 | customers | 13,324 | 0 | 0 | 13,324 | 99,441 |
+| Rerun Batch 2 | orders | 15,029 | 0 | 0 | 15,029 | 99,441 |
+| Rerun Batch 2 | order_items | 14,918 | 0 | 0 | 14,918 | 112,650 |
+
+- Two-way `EXCEPT ALL` parity check confirmed exact row-by-row match between
+  all three isolated tables and the original `staging.*` tables; isolated test
+  tables were dropped afterward in reverse dependency order.
+- Re-ran main pipeline `uv run --env-file .env python scripts/run_pipeline.py`
+  in default `snapshot` mode and verified 12 joined rows in pgAdmin
+  (`audit.pipeline_runs` INNER JOIN `audit.pipeline_step_metrics`): 3 `snapshot`
+  rows for `ecommerce_data_pipeline` (`unchanged_rows`: 99,441 / 99,441 /
+  112,650) above the 9 `upsert` rows from the three incremental test runs.
 
 Runtime checks were executed against local PostgreSQL; evidence is recorded above.
 Matching is based on complete typed rows (explicit column list via `EXCEPT ALL`), not only counts.
@@ -193,7 +253,10 @@ Matching is based on complete typed rows (explicit column list via `EXCEPT ALL`)
 - Orders CSV: `data/raw/test_cases/orders_changed.csv`.
 - Order items generator: `scripts/create_order_items_test_case.py`.
 - Order items CSV: `data/raw/test_cases/order_items_changed.csv`.
+- Simulated batch generator: `scripts/create_simulated_batches.py`.
+- Simulated batch CSVs: `data/raw/simulated_batches/batch_1/` and `batch_2/`.
 - Empty-target integration check: `scripts/verify_empty_target.py`.
+- Incremental-load integration check: `scripts/verify_incremental_load.py`.
 - Runner control-flow tests: `tests/test_run_pipeline.py`.
 - Audit helper unit tests: `tests/test_pipeline_audit.py`.
 - Generated CSV files are excluded from Git.
@@ -203,4 +266,4 @@ Matching is based on complete typed rows (explicit column list via `EXCEPT ALL`)
 - Fresh-clone setup reproduction.
 
 ## Remaining Implementation
-- Incremental loading and updates to existing target rows are not implemented.
+- Scheduling / automated orchestration and dimensional modeling (Star Schema / dbt) are planned for V3.

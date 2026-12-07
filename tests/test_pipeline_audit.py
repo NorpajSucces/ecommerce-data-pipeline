@@ -121,6 +121,88 @@ class PipelineAuditTests(unittest.TestCase):
             ("failed", "Load or verify orders", 7, "run-1"),
         )
 
+    def test_record_step_metrics_inserts_valid_metrics(self):
+        connection, cursor = make_mock_connection()
+
+        with patch.object(
+            pipeline_audit, "get_connection", return_value=connection
+        ):
+            pipeline_audit.record_step_metrics(
+                "run-1",
+                table_name="staging.orders",
+                load_mode="upsert",
+                source_rows=15029,
+                inserted_rows=12824,
+                updated_rows=1705,
+                unchanged_rows=500,
+            )
+
+        cursor.execute.assert_called_once()
+        sql_query, params = cursor.execute.call_args.args
+        self.assertIn("INSERT INTO audit.pipeline_step_metrics", sql_query)
+        self.assertEqual(
+            params,
+            ("run-1", "staging.orders", "upsert", 15029, 12824, 1705, 500),
+        )
+
+    def test_record_step_metrics_rejects_invalid_table_or_mode(self):
+        with self.assertRaises(ValueError):
+            pipeline_audit.record_step_metrics(
+                "run-1",
+                table_name="   ",
+                load_mode="upsert",
+                source_rows=10,
+                inserted_rows=10,
+                updated_rows=0,
+                unchanged_rows=0,
+            )
+
+        with self.assertRaises(ValueError):
+            pipeline_audit.record_step_metrics(
+                "run-1",
+                table_name="staging.orders",
+                load_mode="append",
+                source_rows=10,
+                inserted_rows=10,
+                updated_rows=0,
+                unchanged_rows=0,
+            )
+
+    def test_record_step_metrics_rejects_negative_or_boolean_counts(self):
+        with self.assertRaises(ValueError):
+            pipeline_audit.record_step_metrics(
+                "run-1",
+                table_name="staging.orders",
+                load_mode="upsert",
+                source_rows=10,
+                inserted_rows=-1,
+                updated_rows=11,
+                unchanged_rows=0,
+            )
+
+        with self.assertRaises(ValueError):
+            pipeline_audit.record_step_metrics(
+                "run-1",
+                table_name="staging.orders",
+                load_mode="upsert",
+                source_rows=1,
+                inserted_rows=True,
+                updated_rows=0,
+                unchanged_rows=0,
+            )
+
+    def test_record_step_metrics_rejects_mismatched_row_accounting(self):
+        with self.assertRaises(ValueError):
+            pipeline_audit.record_step_metrics(
+                "run-1",
+                table_name="staging.orders",
+                load_mode="upsert",
+                source_rows=100,
+                inserted_rows=60,
+                updated_rows=30,
+                unchanged_rows=5,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

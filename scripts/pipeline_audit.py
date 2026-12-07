@@ -1,4 +1,4 @@
-# Record pipeline execution history in PostgreSQL.
+# Record pipeline execution history and per-table load metrics in PostgreSQL.
 
 from uuid import uuid4
 
@@ -55,3 +55,58 @@ def finish_run(run_id, *, status, exit_code, failed_step=None):
                 raise RuntimeError(
                     "Expected one running audit record to update."
                 )
+
+
+def record_step_metrics(
+    run_id,
+    *,
+    table_name,
+    load_mode,
+    source_rows,
+    inserted_rows,
+    updated_rows,
+    unchanged_rows,
+):
+    if not table_name or not table_name.strip():
+        raise ValueError("Table name is required.")
+
+    if load_mode not in ("snapshot", "upsert"):
+        raise ValueError("Invalid load mode.")
+
+    counts = (source_rows, inserted_rows, updated_rows, unchanged_rows)
+    if any(
+        isinstance(value, bool) or not isinstance(value, int) or value < 0
+        for value in counts
+    ):
+        raise ValueError("Row counts must be non-negative integers.")
+
+    if inserted_rows + updated_rows + unchanged_rows != source_rows:
+        raise ValueError(
+            "Inserted, updated, and unchanged rows must equal source rows."
+        )
+
+    with get_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO audit.pipeline_step_metrics (
+                    run_id,
+                    table_name,
+                    load_mode,
+                    source_rows,
+                    inserted_rows,
+                    updated_rows,
+                    unchanged_rows
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s);
+                """,
+                (
+                    run_id,
+                    table_name.strip(),
+                    load_mode,
+                    source_rows,
+                    inserted_rows,
+                    updated_rows,
+                    unchanged_rows,
+                ),
+            )

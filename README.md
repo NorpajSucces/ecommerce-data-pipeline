@@ -139,6 +139,24 @@ physical copy of the summary data.
 
 Duration is calculated as `finished_at - started_at`; it is not stored separately.
 
+### audit.pipeline_step_metrics
+
+- Grain: one row per target table processed inside a pipeline run.
+- Composite primary key: (`run_id`, `table_name`).
+- Foreign key: `run_id` references `audit.pipeline_runs.run_id`.
+- Database `CHECK` constraints enforce `load_mode IN ('snapshot', 'upsert')`, non-negative counts, and `inserted_rows + updated_rows + unchanged_rows = source_rows`.
+
+| Column | PostgreSQL type | Nullable | Description |
+|---|---|---|---|
+| `run_id` | `UUID` | No | Parent pipeline execution identifier. |
+| `table_name` | `TEXT` | No | Target table name (for example `staging.orders`). |
+| `load_mode` | `TEXT` | No | Load policy used for the table: `snapshot` or `upsert`. |
+| `source_rows` | `INTEGER` | No | Number of CSV rows read for the table. |
+| `inserted_rows` | `INTEGER` | No | Number of new rows inserted into the target table. |
+| `updated_rows` | `INTEGER` | No | Number of existing rows modified because at least one non-key column changed. |
+| `unchanged_rows` | `INTEGER` | No | Number of rows skipped or matched with identical values. |
+| `recorded_at` | `TIMESTAMPTZ` | No | Timestamp when the step metrics were recorded. |
+
 ### Relationships and JOIN Keys
 
 | Referencing column | Referenced column |
@@ -302,14 +320,15 @@ Inspect the output:
 docker compose --env-file .env exec postgres psql -U ecommerce -d ecommerce -c "SELECT * FROM analytics.monthly_order_summary ORDER BY order_month;"
 ```
 
-### 8. Create the pipeline audit table
+### 8. Create the pipeline audit tables
 
 ```powershell
 Get-Content -Raw .\sql\003_create_pipeline_audit.sql | docker compose --env-file .env exec -T postgres psql -U ecommerce -d ecommerce -v ON_ERROR_STOP=1
+Get-Content -Raw .\sql\004_create_step_metrics.sql | docker compose --env-file .env exec -T postgres psql -U ecommerce -d ecommerce -v ON_ERROR_STOP=1
 ```
 
-This creates `audit.pipeline_runs`. An empty table is expected until the audited
-runner is executed.
+This creates `audit.pipeline_runs` and `audit.pipeline_step_metrics`. Empty
+tables are expected until the audited runner or incremental check is executed.
 
 ## Resuming an Existing Setup
 
@@ -326,14 +345,18 @@ original CSV files. It stops on the first failed step and returns a nonzero exit
 code. Each loader commits independently; the runner does not wrap all steps in
 one transaction.
 
-The staging tables, analytical view, and audit table must already exist. The runner does not
+The staging tables, analytical view, and audit tables must already exist. The runner does not
 start Docker, execute the setup SQL, or schedule future runs. On the existing
 matching dataset, all three loaders report `skipped`, followed by successful
-reconciliation and `Pipeline completed successfully.` Optional CLI overrides
-(`--customers-input`, `--orders-input`, `--order-items-input`) forward `--input`
-to the corresponding loader for controlled validation runs.
+reconciliation and `Pipeline completed successfully.` Optional CLI flags allow
+switching load mode (`--mode snapshot` default, or `--mode upsert`) and passing
+CSV overrides (`--customers-input`, `--orders-input`, `--order-items-input`) to
+the corresponding loader for controlled validation or incremental batch runs.
+The runner forwards `--mode` and `--run-id` to each loader so per-table row
+metrics are recorded automatically in `audit.pipeline_step_metrics`.
 
-All three loaders support matching-data reruns.
+All three loaders support both matching-data snapshot reruns and PostgreSQL 17
+`MERGE` incremental upserts via `scripts/loader_cli.py`.
 The summary is a view, so its query uses the current staging data.
 
 ### Inspect Pipeline History
@@ -341,9 +364,10 @@ The summary is a view, so its query uses the current staging data.
 The runner inserts a `running` audit row before executing the steps and updates
 that row to `succeeded` or `failed` when it finishes. Database `CHECK`
 constraints enforce consistency across `status`, `finished_at`, `failed_step`,
-and `exit_code`. Even a matching-data rerun creates a new audit row. Success is
-reported only after the final audit update succeeds. If initial audit creation
-fails, the runner exits before executing steps.
+and `exit_code`. Even a matching-data rerun creates a new audit row and records
+per-table row counts in `audit.pipeline_step_metrics`. Success is reported only
+after the final audit update succeeds. If initial audit creation fails, the
+runner exits before executing steps.
 
 ```sql
 SELECT
@@ -353,6 +377,26 @@ SELECT
 FROM audit.pipeline_runs
 ORDER BY started_at DESC
 LIMIT 10;
+```
+
+Inspect per-table row metrics joined with run history:
+
+```sql
+SELECT
+    r.pipeline_name,
+    r.status,
+    m.table_name,
+    m.load_mode,
+    m.source_rows,
+    m.inserted_rows,
+    m.updated_rows,
+    m.unchanged_rows,
+    m.recorded_at
+FROM audit.pipeline_runs AS r
+INNER JOIN audit.pipeline_step_metrics AS m
+    ON r.run_id = m.run_id
+ORDER BY r.started_at DESC, m.recorded_at ASC
+LIMIT 12;
 ```
 
 If the process is forcibly terminated or the final audit update fails, a row may
@@ -368,8 +412,9 @@ The `tests` directory contains unit tests for the pipeline runner
 (`tests/test_run_pipeline.py`) and audit helper (`tests/test_pipeline_audit.py`).
 They mock subprocess calls and database connections to verify successful runs,
 step failure handling, keyboard interrupts, audit creation/finalization errors,
-CLI input overrides, and audit state validation without connecting to PostgreSQL
-or requiring `.env`.
+CLI input and `--mode` / `--run-id` forwarding, audit state validation, and
+per-table step metrics accounting without connecting to PostgreSQL or requiring
+`.env`.
 
 ### Check Initial Loading in Isolation
 
@@ -388,6 +433,29 @@ in reverse dependency order in a `finally` block. The three main staging tables
 are not modified. This checks the shared loader with foreign keys active; it
 does not perform a fresh-clone setup or deliberately test invalid foreign keys.
 
+### Check Incremental Loading in Isolation
+
+Because Olist is a historical dataset, incremental batches are simulated
+deterministically from the raw CSV files using a `2018-07-01 00:00:00` cutoff:
+
+```powershell
+uv run python scripts/create_simulated_batches.py
+uv run --env-file .env python scripts/verify_incremental_load.py
+```
+
+- **Batch 1** contains orders purchased before `2018-07-01` (with 1,705 orders
+  that were delivered on or after `2018-07-01` rolled back to pre-delivery
+  status `shipped` or `processing` and `NULL` delivery dates).
+- **Batch 2** contains new orders from `2018-07-01` onward, the 1,705 updated
+  orders restored to their final `delivered` state, and 500 unchanged orders
+  carried over from Batch 1.
+- `scripts/verify_incremental_load.py` creates three isolated FK-linked test
+  tables, runs `Batch 1 → Batch 2 → Rerun Batch 2` using PostgreSQL 17
+  `MERGE ... RETURNING merge_action()` with `IS DISTINCT FROM`, records metrics
+  into `audit.pipeline_runs` and `audit.pipeline_step_metrics`, confirms exact
+  row-by-row parity with the original staging tables via two-way `EXCEPT ALL`,
+  and drops the test tables in a `finally` block.
+
 ## Data Quality Findings
 
 - Order IDs and customer IDs were populated and unique.
@@ -401,8 +469,8 @@ The cause of the shipped order without items has not been established.
 
 ## Limitations
 
-- Historical data and manual execution.
-- Incremental loading and updates to existing target rows are not implemented.
+- Historical dataset and manual execution (incremental batches are simulated
+  deterministically from Olist timestamps).
 - No scheduling, dashboard, or cloud deployment.
 - Freight values and product/seller references were not validated.
 - Fresh-clone reproduction is pending verification.

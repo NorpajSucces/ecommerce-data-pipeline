@@ -23,6 +23,12 @@ def parse_args(argv=None):
         description="Run the e-commerce data pipeline and record audit history."
     )
     parser.add_argument(
+        "--mode",
+        choices=("snapshot", "upsert"),
+        default="snapshot",
+        help="Loader mode for staging tables (default: snapshot).",
+    )
+    parser.add_argument(
         "--customers-input",
         type=Path,
         default=None,
@@ -78,6 +84,7 @@ def main(argv=None):
         return 1
 
     print(f"Pipeline run ID: {run_id}", flush=True)
+    print(f"Pipeline mode: {args.mode}", flush=True)
     label = "Pipeline setup"
 
     try:
@@ -93,6 +100,7 @@ def main(argv=None):
             command = [sys.executable, str(script_path)]
 
             if input_arg is not None:
+                command.extend(["--mode", args.mode, "--run-id", str(run_id)])
                 custom_input = getattr(args, input_arg)
                 if custom_input is not None:
                     command.extend(["--input", str(custom_input)])
