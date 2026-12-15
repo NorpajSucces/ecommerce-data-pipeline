@@ -1,19 +1,84 @@
 # E-Commerce Data Pipeline
 
-A local batch data pipeline that loads Olist e-commerce CSV files into
-PostgreSQL and produces independently verified monthly transaction summaries.
+[![CI](https://github.com/NorpajSucces/ecommerce-data-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/NorpajSucces/ecommerce-data-pipeline/actions/workflows/ci.yml)
+
+A local end-to-end batch data pipeline that loads Olist e-commerce CSV files into
+PostgreSQL 17, tracks execution and row-level audit metrics, builds a Kimball
+analytics Star Schema, and reconciles outputs independently against source data.
 
 ## Problem
 
 Order, customer, and item records are distributed across separate CSV files.
-An analyst needs a consistent monthly summary with clearly defined metrics
-and checks against the source data.
+Analysts need reliable, repeatable ingestion (supporting both strict snapshots
+and incremental upserts), operational run visibility, and a clean analytical
+Star Schema with verified financial and delivery SLA metrics.
 
-## Pipeline
+## Architecture
 
-CSV files → Python profiling → PostgreSQL staging tables (snapshot or `MERGE` upsert)
-→ Analytics Star Schema (`dim_*`, `fct_*`) & monthly summary view
-→ Independent CSV & Star Schema reconciliation + PostgreSQL audit tracking
+```mermaid
+flowchart TD
+    subgraph Raw["Raw Layer (Local CSV)"]
+        CSV["Olist CSVs / Simulated Batches"]
+    end
+
+    subgraph Runner["Orchestration (scripts/run_pipeline.py — 7 steps)"]
+        LOAD["Shared CLI Loaders (--mode snapshot | upsert)"]
+        BUILD["Star Schema Builder (build_star_schema.py)"]
+        VERIFY["Reconciliation (verify_monthly_summary & verify_star_schema)"]
+    end
+
+    subgraph Staging["PostgreSQL: staging.*"]
+        STG_C["staging.customers (99,441)"]
+        STG_O["staging.orders (99,441)"]
+        STG_I["staging.order_items (112,650)"]
+    end
+
+    subgraph Analytics["PostgreSQL: analytics.* (Star Schema + View)"]
+        DIM_D["analytics.dim_date (774)"]
+        DIM_C["analytics.dim_customers (99,441)"]
+        FCT_O["analytics.fct_orders (99,441)"]
+        FCT_I["analytics.fct_order_items (112,650)"]
+        VIEW_M["analytics.monthly_order_summary (view)"]
+    end
+
+    subgraph Audit["PostgreSQL: audit.*"]
+        AUD_R["audit.pipeline_runs"]
+        AUD_M["audit.pipeline_step_metrics"]
+    end
+
+    CSV --> LOAD
+    LOAD --> STG_C
+    LOAD --> STG_O
+    LOAD --> STG_I
+    LOAD --> AUD_M
+    Runner --> AUD_R
+
+    STG_C --> BUILD
+    STG_O --> BUILD
+    STG_I --> BUILD
+    BUILD --> DIM_D
+    BUILD --> DIM_C
+    BUILD --> FCT_O
+    BUILD --> FCT_I
+    STG_O --> VIEW_M
+    STG_I --> VIEW_M
+
+    FCT_O --> VERIFY
+    FCT_I --> VERIFY
+    VIEW_M --> VERIFY
+    CSV --> VERIFY
+```
+
+## Design Decisions & Trade-offs
+
+| Decision | Why this approach | Trade-off |
+|---|---|---|
+| **Stage into `TEMP TABLE` via `COPY` before target sync** | High-throughput bulk ingestion with header, type, and PK validation inside a transaction before touching target rows. | Uses temporary disk/memory and holds a `SHARE ROW EXCLUSIVE` table lock during load. |
+| **Dual load contracts (`--mode snapshot` vs `--mode upsert`)** | `snapshot` rejects unexpected diffs using two-way `EXCEPT ALL` (full typed rows, not just counts); `upsert` uses PostgreSQL 17 `MERGE ... RETURNING merge_action()` with NULL-safe `IS DISTINCT FROM`. | Maintains two loader modules instead of one, but keeps each policy explicit and testable. |
+| **Separate audit transactions + DB `CHECK` constraints** | `audit.pipeline_runs` and `audit.pipeline_step_metrics` commit independently so a loader rollback never erases failure history; DB constraints enforce state and row-accounting invariants (`inserted + updated + unchanged = source_rows`). | An abrupt kill (`SIGKILL`) can leave a run marked `running` without automated cleanup. |
+| **Physical Star Schema tables refreshed with `ON CONFLICT`** | Provides indexed, query-ready dimensions and facts (`dim_date`, `dim_customers`, `fct_orders`, `fct_order_items`) that refresh idempotently without `DROP TABLE CASCADE` breaking foreign keys. | Adds a build step after staging loads compared to using views alone. |
+| **Pre-aggregated `fct_orders` with `LEFT JOIN` + `COALESCE`** | Eliminates order-to-item fan-out errors while preserving the 775 orders without items, and precomputes delivery SLA (`delivery_days`, `is_late_delivery`) and repeat-order sequence (`ROW_NUMBER()`). | Requires refreshing `fct_orders` whenever underlying order or item rows change. |
+| **Offline mocked unit tests + GitHub Actions CI (`ruff` + `unittest`)** | Verifies linting, locked dependency install (`uv sync --locked`), and runner/audit logic in ~12 seconds on Linux without Docker or raw CSVs. | Live PostgreSQL behavior is verified separately via isolated integration scripts. |
 
 ## Stack
 
@@ -22,6 +87,7 @@ CSV files → Python profiling → PostgreSQL staging tables (snapshot or `MERGE
 - PostgreSQL 17
 - Docker Compose
 - SQL
+- Ruff & GitHub Actions CI
 
 ## Dataset
 
@@ -485,19 +551,23 @@ LIMIT 12;
 If the process is forcibly terminated or the final audit update fails, a row may
 remain `running`. Automatic recovery of these records is not implemented.
 
-### Run Offline Unit Tests
+### Run Linter and Offline Unit Tests
 
 ```powershell
+uv run ruff check .
 uv run python -m unittest discover -s tests -v
 ```
 
-The `tests` directory contains unit tests for the pipeline runner
-(`tests/test_run_pipeline.py`) and audit helper (`tests/test_pipeline_audit.py`).
-They mock subprocess calls and database connections to verify successful runs,
-step failure handling, keyboard interrupts, audit creation/finalization errors,
-CLI input and `--mode` / `--run-id` forwarding, audit state validation, and
-per-table step metrics accounting without connecting to PostgreSQL or requiring
-`.env`.
+`ruff` checks Python style and static lint rules (`E`, `F`, `W`) configured in
+`pyproject.toml`. The `tests` directory contains unit tests for the pipeline
+runner (`tests/test_run_pipeline.py`) and audit helper
+(`tests/test_pipeline_audit.py`). They mock subprocess calls and database
+connections to verify successful runs, step failure handling, keyboard
+interrupts, audit creation/finalization errors, CLI input and `--mode` /
+`--run-id` forwarding, audit state validation, and per-table step metrics
+accounting without connecting to PostgreSQL or requiring `.env`. Both checks
+run automatically on every push and pull request to `main` via
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ### Check Initial Loading in Isolation
 

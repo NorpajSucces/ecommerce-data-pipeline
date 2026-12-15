@@ -72,7 +72,20 @@ PostgreSQL SQL transformations:
   - Audited in `audit.pipeline_runs`: `status = succeeded`, `failed_step = NULL`,
     `exit_code = 0`, duration `24.18s`.
 
-## Remaining Scope for V3
+### V3B — Ruff Linter & GitHub Actions CI
+- Added `ruff` as a dev dependency (`uv add --dev ruff`) with `[tool.ruff]`
+  configuration (`target-version = "py313"`, `line-length = 88`, rules `E`, `F`, `W`).
+- Initial scan found zero logic (`F`) or style (`E`) errors and 22 trailing-newline
+  findings (`W292`), all auto-fixed via `uv run ruff check --fix .` → `All checks passed!`.
+- Added `.github/workflows/ci.yml` running `uv sync --locked`, `uv run ruff check .`,
+  and `uv run python -m unittest discover -s tests -v` on `ubuntu-latest` for every
+  push and pull request to `main`.
+- Verified live on GitHub Actions (`CI #1`, commit `855c2d1`, reviewed from screenshot):
+  passed green in `12s`, confirming reproducible dependency installation and
+  cross-platform (Windows + Linux) test parity.
+
+## Remaining Optional Enhancements
 - Optional dimension expansion (`dim_products`, `dim_sellers`) if additional
   Olist CSVs are added.
-- CI automation (GitHub Actions + linter) and fresh-clone setup verification.
+- Fresh-clone local database setup reproduction from scratch.
+- Optional dbt migration or BI dashboard layer on top of `analytics.*`.
