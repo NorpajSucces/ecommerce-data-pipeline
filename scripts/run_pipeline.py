@@ -14,7 +14,9 @@ steps = [
     ("Load or verify customers", "load_customers.py", "customers_input"),
     ("Load or verify orders", "load_orders.py", "orders_input"),
     ("Load or verify order items", "load_order_items.py", "order_items_input"),
+    ("Build star schema", "build_star_schema.py", None),
     ("Verify monthly summary", "verify_monthly_summary.py", None),
+    ("Verify star schema", "verify_star_schema.py", None),
 ]
 
 

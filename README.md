@@ -11,8 +11,9 @@ and checks against the source data.
 
 ## Pipeline
 
-CSV files → Python profiling → PostgreSQL staging tables
-→ SQL monthly summary view → independent CSV reconciliation
+CSV files → Python profiling → PostgreSQL staging tables (snapshot or `MERGE` upsert)
+→ Analytics Star Schema (`dim_*`, `fct_*`) & monthly summary view
+→ Independent CSV & Star Schema reconciliation + PostgreSQL audit tracking
 
 ## Stack
 
@@ -37,8 +38,13 @@ Raw datasets are excluded from Git.
 ## Data Dictionary
 
 This reference follows the table definitions in
-[`sql/001_create_staging.sql`](sql/001_create_staging.sql) and the view in
-[`sql/002_create_monthly_summary.sql`](sql/002_create_monthly_summary.sql).
+[`sql/001_create_staging.sql`](sql/001_create_staging.sql), the view in
+[`sql/002_create_monthly_summary.sql`](sql/002_create_monthly_summary.sql),
+the audit tables in [`sql/003_create_pipeline_audit.sql`](sql/003_create_pipeline_audit.sql)
+and [`sql/004_create_step_metrics.sql`](sql/004_create_step_metrics.sql),
+and the Star Schema tables in
+[`sql/005_create_dimensions.sql`](sql/005_create_dimensions.sql) and
+[`sql/006_create_facts.sql`](sql/006_create_facts.sql).
 `Nullable` describes whether the database column accepts SQL NULL; it does not
 describe how many missing values were observed during profiling.
 All `TIMESTAMP` columns below are `TIMESTAMP WITHOUT TIME ZONE`.
@@ -121,6 +127,36 @@ product can appear in multiple item rows.
 The view derives its rows from staging when queried; it is not a separate
 physical copy of the summary data.
 
+### analytics.dim_date
+
+- Object type: table (`sql/005_create_dimensions.sql`).
+- Grain: one row per calendar date from the earliest to the latest order purchase date (`2016-09-04` to `2018-10-17`, 774 days).
+- Primary key: `date_key` (`INTEGER` in `YYYYMMDD` format).
+- Key columns: `full_date`, `year`, `quarter`, `month`, `month_name`, `day_of_month`, `day_of_week` (ISO `1`–`7`), `day_name`, `is_weekend`.
+
+### analytics.dim_customers
+
+- Object type: table (`sql/005_create_dimensions.sql`).
+- Grain: one row per `customer_id`.
+- Primary key: `customer_id`.
+- Key columns: `customer_unique_id`, `customer_zip_code_prefix`, `customer_city`, `customer_state`.
+
+### analytics.fct_orders
+
+- Object type: table (`sql/006_create_facts.sql`).
+- Grain: one row per order (`order_id`), with item totals pre-aggregated to prevent fan-out joins.
+- Primary key: `order_id`.
+- Foreign keys: `customer_id` → `analytics.dim_customers(customer_id)`, `purchase_date_key` → `analytics.dim_date(date_key)`.
+- Key metrics: `item_count`, `total_item_value`, `total_freight_value`, `gross_order_value`, `delivery_days`, `estimated_delivery_days`, `is_late_delivery`, `customer_order_seq`, `is_repeat_order`.
+
+### analytics.fct_order_items
+
+- Object type: table (`sql/006_create_facts.sql`).
+- Grain: one row per item line within an order (`order_id`, `order_item_id`).
+- Composite primary key: (`order_id`, `order_item_id`).
+- Foreign keys: `order_id` → `analytics.fct_orders(order_id)`, `customer_id` → `analytics.dim_customers(customer_id)`, `purchase_date_key` → `analytics.dim_date(date_key)`.
+- Key metrics: `product_id`, `seller_id`, `shipping_limit_date`, `price`, `freight_value`, `total_line_value`.
+
 ### audit.pipeline_runs
 
 - Grain: one row per recorded pipeline invocation.
@@ -163,6 +199,12 @@ Duration is calculated as `finished_at - started_at`; it is not stored separatel
 |---|---|
 | `staging.orders.customer_id` | `staging.customers.customer_id` |
 | `staging.order_items.order_id` | `staging.orders.order_id` |
+| `analytics.fct_orders.customer_id` | `analytics.dim_customers.customer_id` |
+| `analytics.fct_orders.purchase_date_key` | `analytics.dim_date.date_key` |
+| `analytics.fct_order_items.order_id` | `analytics.fct_orders.order_id` |
+| `analytics.fct_order_items.customer_id` | `analytics.dim_customers.customer_id` |
+| `analytics.fct_order_items.purchase_date_key` | `analytics.dim_date.date_key` |
+| `audit.pipeline_step_metrics.run_id` | `audit.pipeline_runs.run_id` |
 
 Each order references one customer record, and each item references one order.
 When orders are joined to items, order-level fields repeat for each item.
@@ -202,6 +244,29 @@ FROM analytics.monthly_order_summary
 ORDER BY order_month;
 ```
 
+Analyze top customer states by delivered revenue, delivery SLA, and repeat orders using the Star Schema:
+
+```sql
+SELECT
+    c.customer_state,
+    COUNT(*) AS delivered_orders,
+    SUM(f.total_item_value) AS total_item_revenue,
+    ROUND(AVG(f.delivery_days), 2) AS avg_delivery_days,
+    ROUND(
+        100.0 * COUNT(*) FILTER (WHERE f.is_late_delivery)
+        / NULLIF(COUNT(*) FILTER (WHERE f.is_late_delivery IS NOT NULL), 0),
+        2
+    ) AS late_delivery_pct,
+    COUNT(*) FILTER (WHERE f.is_repeat_order) AS repeat_orders
+FROM analytics.fct_orders AS f
+INNER JOIN analytics.dim_customers AS c
+    ON f.customer_id = c.customer_id
+WHERE f.order_status = 'delivered'
+GROUP BY c.customer_state
+ORDER BY total_item_revenue DESC
+LIMIT 5;
+```
+
 ## Analytical Rules
 
 - Include orders with status `delivered` in the dataset snapshot.
@@ -217,12 +282,14 @@ Output: `analytics.monthly_order_summary`.
 
 | Check | Result |
 |---|---:|
-| Customers loaded | 99,441 |
-| Orders loaded | 99,441 |
-| Order items loaded | 112,650 |
-| Months reconciled | 23 |
-| Delivered orders | 96,478 |
-| Total item value | 13221498.11 |
+| Customers loaded (`staging.customers` / `analytics.dim_customers`) | 99,441 |
+| Orders loaded (`staging.orders` / `analytics.fct_orders`) | 99,441 |
+| Order items loaded (`staging.order_items` / `analytics.fct_order_items`) | 112,650 |
+| Calendar dates (`analytics.dim_date`, `2016-09-04` to `2018-10-17`) | 774 |
+| All-orders item value (`fct_orders` & `fct_order_items`) | 13591643.70 |
+| Months reconciled (`analytics.monthly_order_summary`) | 23 |
+| Delivered orders (`fct_orders` & `monthly_order_summary`) | 96,478 |
+| Delivered item value (`fct_orders` & `monthly_order_summary`) | 13221498.11 |
 
 Each month's order count and item value matched an independent calculation
 from the source CSV files using Python and Decimal.
@@ -330,6 +397,21 @@ Get-Content -Raw .\sql\004_create_step_metrics.sql | docker compose --env-file .
 This creates `audit.pipeline_runs` and `audit.pipeline_step_metrics`. Empty
 tables are expected until the audited runner or incremental check is executed.
 
+### 9. Build and verify the analytics Star Schema
+
+```powershell
+uv run --env-file .env python scripts/build_star_schema.py
+uv run --env-file .env python scripts/verify_star_schema.py
+```
+
+`scripts/build_star_schema.py` idempotently applies
+`sql/005_create_dimensions.sql` (`analytics.dim_date`, `analytics.dim_customers`)
+and `sql/006_create_facts.sql` (`analytics.fct_orders`, `analytics.fct_order_items`)
+using `ON CONFLICT` updates. `scripts/verify_star_schema.py` reconciles row
+counts against `staging`, financial sums across `fct_orders` and
+`fct_order_items`, delivered totals against `analytics.monthly_order_summary`,
+and row-level business logic invariants.
+
 ## Resuming an Existing Setup
 
 After completing the initial setup, start PostgreSQL and run the pipeline:
@@ -339,11 +421,12 @@ docker compose --env-file .env up -d --wait
 uv run --env-file .env python scripts/run_pipeline.py
 ```
 
-The runner checks the database connection, runs the customers, orders, and order
-items loaders in dependency order, and reconciles the monthly summary against the
-original CSV files. It stops on the first failed step and returns a nonzero exit
-code. Each loader commits independently; the runner does not wrap all steps in
-one transaction.
+The runner executes 7 sequential steps: checks the database connection, runs the
+customers, orders, and order items loaders in dependency order, refreshes the
+analytics Star Schema, reconciles the monthly summary against the original CSV
+files, and verifies Star Schema invariants. It stops on the first failed step
+and returns a nonzero exit code. Each loader commits independently; the runner
+does not wrap all steps in one transaction.
 
 The staging tables, analytical view, and audit tables must already exist. The runner does not
 start Docker, execute the setup SQL, or schedule future runs. On the existing
@@ -483,3 +566,4 @@ The cause of the shipped order without items has not been established.
 - [Order items profiling](docs/order-items-profiling.md)
 - [V1 validation results](docs/v1-validation.md)
 - [V2 validation results](docs/v2-validation.md)
+- [V3 validation results](docs/v3-validation.md)

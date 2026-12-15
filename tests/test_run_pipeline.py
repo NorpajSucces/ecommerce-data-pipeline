@@ -17,7 +17,9 @@ ALL_STEPS = [
     "load_customers.py",
     "load_orders.py",
     "load_order_items.py",
+    "build_star_schema.py",
     "verify_monthly_summary.py",
+    "verify_star_schema.py",
 ]
 
 
@@ -185,6 +187,21 @@ class PipelineRunnerTests(unittest.TestCase):
             argv=["--mode", "upsert"],
             subprocess_side_effect=[None] * len(ALL_STEPS),
         )
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("Pipeline mode: upsert", stdout)
+
+        for idx in (0, 4, 5, 6):
+            non_loader_cmd = mocked_run.call_args_list[idx].args[0]
+            self.assertNotIn("--mode", non_loader_cmd)
+            self.assertNotIn("--run-id", non_loader_cmd)
+
+        for idx in (1, 2, 3):
+            loader_cmd = mocked_run.call_args_list[idx].args[0]
+            self.assertEqual(
+                loader_cmd[-4:],
+                ["--mode", "upsert", "--run-id", "test-run-id"],
+            )
 
         self.assertEqual(exit_code, 0)
         self.assertIn("Pipeline mode: upsert", stdout)
